@@ -1,13 +1,9 @@
 'use strict';
 
 /**
- * Blackmagic Design MultiView 16 — Companion Module
- * Erweiterung: set_input_label mit Variable-Parsing (inkl. Local Variables)
- *
- * Hinweis:
- *  - Dieses Modul “emuliert” einen Videohub-Client: Befehle werden als Textblöcke über TCP/9990 gesendet.
- *  - Routing/Naming werden normalerweise im Videohub-Modul abgebildet; hier fügen wir
- *    eine eigene Label-Action hinzu, die Variablen unterstützt.
+ * Blackmagic Design MultiView 16 — Companion Module (Kurzversion)
+ * - NEU: set_input_label (mit Variablen)
+ * - NEU: rename_source wird übersteuert und löst Variablen im "New label" Feld auf
  */
 
 // Versuche, die Videohub-Basis zu laden (das MV16-Modul “extendet” sie).
@@ -16,10 +12,9 @@ try {
   VideohubBase = require('companion-module-bmd-videohub');
 } catch (e1) {
   try {
-    // Fallback für manche Setups
     VideohubBase = require('../companion-module-bmd-videohub');
   } catch (e2) {
-    // Letzter Fallback: ohne Base weiterarbeiten (nur die hier definierten Befehle funktionieren)
+    // Minimaler Fallback (nur damit das File auch ohne Base nicht crasht)
     VideohubBase = class {
       constructor(system, id, config) {
         this.system = system;
@@ -36,21 +31,21 @@ try {
   }
 }
 
-/** kleine Helferfunktion: Variablen (inkl. Local Variables) parsen */
+/** Variablen (inkl. Local Variables) parsen – kompatibel mit 2.x/3.x */
 async function parseVarsCompat(self, context, input) {
   const raw = input == null ? '' : String(input);
 
-  // Companion 3.x+: Kontext-Parser (empfohlen)
+  // Companion 3.x+: Kontext-Parser
   if (context && typeof context.parseVariablesInString === 'function') {
     return await context.parseVariablesInString(raw);
   }
 
-  // Falls Instanz bereits eine Parser-Methode besitzt
+  // Instanz hat evtl. selbst eine Parser-Methode
   if (self && typeof self.parseVariablesInString === 'function') {
     return await self.parseVariablesInString(raw);
   }
 
-  // Legacy 2.x: system.emit('variable_parse', ...)
+  // Legacy 2.x
   if (self && self.system && typeof self.system.emit === 'function') {
     return await new Promise((resolve) => {
       try {
@@ -64,36 +59,24 @@ async function parseVarsCompat(self, context, input) {
   return raw;
 }
 
-/** robuste Sendefunktion — versucht mehrere mögliche Socket-Methoden */
+/** Textblock über vorhandene TCP-Methoden senden */
 async function sendTextBlock(self, block) {
   if (!block) return;
-
   try {
-    if (typeof self.sendCommand === 'function') {
-      return await self.sendCommand(block);
-    }
-    if (self.socket && typeof self.socket.send === 'function') {
-      return self.socket.send(block);
-    }
-    if (self.tcp && typeof self.tcp.send === 'function') {
-      return self.tcp.send(block);
-    }
-    // Manche Videohub-Basen stellen write/sendRaw zur Verfügung
-    if (typeof self.sendRaw === 'function') {
-      return await self.sendRaw(block);
-    }
+    if (typeof self.sendCommand === 'function') return await self.sendCommand(block);
+    if (self.socket && typeof self.socket.send === 'function') return self.socket.send(block);
+    if (self.tcp && typeof self.tcp.send === 'function') return self.tcp.send(block);
+    if (typeof self.sendRaw === 'function') return await self.sendRaw(block);
   } catch (e) {
     self.log('error', `Send failed: ${e?.message || e}`);
     return;
   }
-
   self.log('error', 'No TCP sender available to deliver command');
 }
 
 class instance extends VideohubBase {
   constructor(system, id, config) {
     super(system, id, config);
-    /** Anzahl der sichtbaren “Fenster”-Outputs des MV16 (zur Sicherheit Default 16) */
     this.outputCount = typeof this.outputCount === 'number' ? this.outputCount : 16;
   }
 
@@ -103,9 +86,7 @@ class instance extends VideohubBase {
   }
 
   destroy() {
-    try {
-      super.destroy();
-    } catch {}
+    try { super.destroy(); } catch {}
   }
 
   updateConfig(config) {
@@ -113,72 +94,63 @@ class instance extends VideohubBase {
     this.updateActions();
   }
 
-  /**
-   * Actions definieren
-   * Wir ergänzen eine neue Action `set_input_label` mit useVariables: true
-   * und belassen die bestehenden MV16-spezifischen Actions (solo/layout/etc.).
-   */
+  /** Actions definieren */
   updateActions() {
     const actions = {};
 
-    // ——— NEU: Input-Label setzen (mit Variablen) ———
-    actions['set_input_label'] = {
-      label: 'Set input label (MV16)',
+    // -------- Übersteuerung: "Rename source" mit Variablen im Label --------
+    actions['rename_source'] = {
+      label: 'Rename source',
       options: [
         {
-          type: 'number',
-          id: 'input',
-          label: 'Input (1–16)',
-          min: 1,
-          max: 16,
+          type: 'dropdown',
+          id: 'source',
+          label: 'Source',
           default: 1,
-          step: 1,
+          choices: Array.from({ length: 16 }, (_, i) => ({ id: i + 1, label: String(i + 1) })),
         },
         {
           type: 'textinput',
           id: 'label',
-          label: 'Label text',
+          label: 'New label',
           default: '',
-          useVariables: true, // <- zeigt Variablen-Picker & erlaubt Local Variables
+          useVariables: true, // <- Variablen-Icon + Local Variables
         },
       ],
     };
 
-    // ——— Bestehende, typische MV16-spezifische Actions (wie im Original) ———
-    // Hinweis: Routing/Naming “Hauptfunktionen” bleiben im Videohub-Modul.
+    // -------- Unsere zusätzliche Action: Set input label (MV16) --------
+    actions['set_input_label'] = {
+      label: 'Set input label (MV16)',
+      options: [
+        { type: 'number', id: 'input', label: 'Input (1–16)', min: 1, max: 16, default: 1, step: 1 },
+        { type: 'textinput', id: 'label', label: 'Label text', default: '', useVariables: true },
+      ],
+    };
+
+    // -------- Bestehende MV16-spezifische Settings --------
     actions['route_solo'] = {
       label: 'Route SOLO output to source',
-      options: [
-        { type: 'number', id: 'source', label: 'Source (1–16)', min: 1, max: 16, default: 1, step: 1 },
-      ],
+      options: [{ type: 'number', id: 'source', label: 'Source (1–16)', min: 1, max: 16, default: 1, step: 1 }],
     };
 
     actions['route_audio'] = {
       label: 'Route AUDIO output to source',
-      options: [
-        { type: 'number', id: 'source', label: 'Source (1–16)', min: 1, max: 16, default: 1, step: 1 },
-      ],
+      options: [{ type: 'number', id: 'source', label: 'Source (1–16)', min: 1, max: 16, default: 1, step: 1 }],
     };
 
     actions['set_solo'] = {
       label: 'Enable SOLO mode',
       options: [
-        { type: 'dropdown', id: 'setting', label: 'Solo enabled', default: 'true', choices: [
-          { id: 'true', label: 'On' },
-          { id: 'false', label: 'Off' },
-        ]},
+        { type: 'dropdown', id: 'setting', label: 'Solo enabled', default: 'true', choices: [{ id: 'true', label: 'On' }, { id: 'false', label: 'Off' }] },
       ],
     };
 
     actions['set_layout'] = {
       label: 'Set layout',
       options: [
-        // Die genauen Werte sind Geräte-Firmware-abhängig; häufige Presets:
         { type: 'dropdown', id: 'setting', label: 'Layout', default: '4x4', choices: [
-          { id: '4x4', label: 'Grid 4x4' },
-          { id: '3x3', label: 'Grid 3x3' },
-          { id: '2x2', label: 'Grid 2x2' },
-          { id: 'solo', label: 'Solo (1-Up)' },
+          { id: '4x4', label: 'Grid 4x4' }, { id: '3x3', label: 'Grid 3x3' }, { id: '2x2', label: 'Grid 2x2' }, { id: 'solo', label: 'Solo (1-Up)' },
         ]},
       ],
     };
@@ -187,95 +159,67 @@ class instance extends VideohubBase {
       label: 'Set output format',
       options: [
         { type: 'dropdown', id: 'setting', label: 'Format', default: 'auto', choices: [
-          { id: 'auto', label: 'Auto' },
-          { id: '1080p', label: '1080p' },
-          { id: '1080i', label: '1080i' },
-          { id: '720p', label: '720p' },
-          { id: '2160p', label: '2160p (UHD)' },
+          { id: 'auto', label: 'Auto' }, { id: '1080p', label: '1080p' }, { id: '1080i', label: '1080i' }, { id: '720p', label: '720p' }, { id: '2160p', label: '2160p (UHD)' },
         ]},
       ],
     };
 
     actions['set_border'] = {
       label: 'Display border',
-      options: [
-        { type: 'dropdown', id: 'setting', label: 'Border', default: 'true', choices: [
-          { id: 'true', label: 'On' },
-          { id: 'false', label: 'Off' },
-        ]},
-      ],
+      options: [{ type: 'dropdown', id: 'setting', label: 'Border', default: 'true', choices: [{ id: 'true', label: 'On' }, { id: 'false', label: 'Off' }] }],
     };
 
     actions['set_labels'] = {
       label: 'Display labels',
-      options: [
-        { type: 'dropdown', id: 'setting', label: 'Labels', default: 'true', choices: [
-          { id: 'true', label: 'On' },
-          { id: 'false', label: 'Off' },
-        ]},
-      ],
+      options: [{ type: 'dropdown', id: 'setting', label: 'Labels', default: 'true', choices: [{ id: 'true', label: 'On' }, { id: 'false', label: 'Off' }] }],
     };
 
     actions['set_meters'] = {
       label: 'Display audio meters',
-      options: [
-        { type: 'dropdown', id: 'setting', label: 'Meters', default: 'true', choices: [
-          { id: 'true', label: 'On' },
-          { id: 'false', label: 'Off' },
-        ]},
-      ],
+      options: [{ type: 'dropdown', id: 'setting', label: 'Meters', default: 'true', choices: [{ id: 'true', label: 'On' }, { id: 'false', label: 'Off' }] }],
     };
 
     actions['set_tally'] = {
       label: 'Display SDI tally',
-      options: [
-        { type: 'dropdown', id: 'setting', label: 'SDI tally', default: 'true', choices: [
-          { id: 'true', label: 'On' },
-          { id: 'false', label: 'Off' },
-        ]},
-      ],
+      options: [{ type: 'dropdown', id: 'setting', label: 'SDI tally', default: 'true', choices: [{ id: 'true', label: 'On' }, { id: 'false', label: 'Off' }] }],
     };
 
     this.setActions(actions);
   }
 
   /**
-   * Führt eine Action aus
-   * Wichtig: für `set_input_label` wird der Text mit Variablen-Auflösung verarbeitet.
-   *
-   * @param {Object} action
+   * Action-Handler: variablefähige 'rename_source' + 'set_input_label'
    */
   async action(action, context) {
-    // Super aufrufen, damit ggf. Basis-Handling greift
-    try {
-      if (super.action) {
-        super.action(action, context);
-      }
-    } catch {}
+    try { super.action?.(action, context); } catch {}
 
     let cmd;
     const opt = action.options || {};
 
-    // Haupt-Routing/Naming sind im Videohub-Modul; hier spezielle MV16-Funktionen
     switch (action.action) {
-      // ——— NEU: Input-Label setzen (mit Variablen) ———
-      case 'set_input_label': {
-        const idx = Number(opt.input) - 1; // Protokoll ist 0-basiert
+      // NEU: übersteuerte Videohub-Action
+      case 'rename_source': {
+        const idx = Number(opt.source) - 1; // Videohub ist 0-basiert
         const raw = opt.label ?? '';
         const resolved = await parseVarsCompat(this, context, raw);
+        cmd = 'INPUT LABELS:\n' + idx + ' ' + resolved + '\n\n';
+        break;
+      }
 
-        // Videohub-Protokoll: INPUT LABELS:\n<index> <text>\n\n
+      // Unsere zusätzliche Action
+      case 'set_input_label': {
+        const idx = Number(opt.input) - 1;
+        const raw = opt.label ?? '';
+        const resolved = await parseVarsCompat(this, context, raw);
         cmd = 'INPUT LABELS:\n' + idx + ' ' + resolved + '\n\n';
         break;
       }
 
       case 'route_solo':
-        // SOLO-Output wird häufig als „outputCount“ adressiert
         cmd = 'VIDEO OUTPUT ROUTING:\n' + this.outputCount + ' ' + opt.source + '\n\n';
         break;
 
       case 'route_audio':
-        // Audio-Out oft „outputCount + 1“
         cmd = 'VIDEO OUTPUT ROUTING:\n' + (this.outputCount + 1) + ' ' + opt.source + '\n\n';
         break;
 
@@ -308,15 +252,13 @@ class instance extends VideohubBase {
         break;
 
       default:
-        // nicht von uns – Base/Videohub macht evtl. etwas damit
         break;
     }
 
-    if (cmd) {
-      await sendTextBlock(this, cmd);
-    }
+    if (cmd) await sendTextBlock(this, cmd);
   }
 }
 
 module.exports = instance;
+
 
